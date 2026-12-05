@@ -25,6 +25,7 @@ import org.apache.kafka.clients.admin.MemberDescription;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.GroupProtocol;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.consumer.RangeAssignor;
 import org.apache.kafka.clients.consumer.RoundRobinAssignor;
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -179,6 +180,43 @@ public class DescribeConsumerGroupTest {
             } catch (ExecutionException ee) {
                 assertInstanceOf(GroupIdNotFoundException.class, ee.getCause(),
                         "Expected the group '" + missingGroup + "' to throw GroupIdNotFoundException");
+            }
+        }
+    }
+
+    @ClusterTest
+    public void testDescribeLagSummary(ClusterInstance clusterInstance) throws Exception {
+        this.clusterInstance = clusterInstance;
+        String topic = TOPIC_PREFIX + "summary";
+        String group = GROUP_PREFIX + "summary";
+        clusterInstance.createTopic(topic, 4, (short) 1);
+        int[] lags = {100, 50, 0, 400};
+        Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>();
+        for (int partition = 0; partition < lags.length; partition++) {
+            sendRecords(topic, partition, lags[partition]);
+            offsets.put(new TopicPartition(topic, partition), new OffsetAndMetadata(0));
+        }
+        try (Admin admin = clusterInstance.admin()) {
+            admin.alterConsumerGroupOffsets(group, offsets).all().get();
+        }
+
+        for (boolean explicitOffsets : List.of(false, true)) {
+            List<String> args = new ArrayList<>(List.of(
+                "--bootstrap-server", clusterInstance.bootstrapServers(), "--describe", "--group", group, "--summary"));
+            if (explicitOffsets)
+                args.add("--offsets");
+            try (ConsumerGroupCommand.ConsumerGroupService service = consumerGroupService(args.toArray(new String[0]))) {
+                Entry<String, String> output = ToolsTestUtils.grabConsoleOutputAndError(describeGroups(service));
+                assertEquals("""
+                    Consumer group: test.group.summary
+                    Total partitions: 4
+                    Known lag partitions: 4
+                    Unknown lag partitions: 0
+                    Lagging partitions: 3
+                    Total lag: 550
+                    Average lag: 137.5
+                    Maximum lag: 400""", output.getKey().trim());
+                assertTrue(output.getValue().contains("has no active members"));
             }
         }
     }
@@ -1041,6 +1079,19 @@ public class DescribeConsumerGroupTest {
                             assignmentState.clientId().map(c -> !c.trim().equals(ConsumerGroupCommand.MISSING_COLUMN_VALUE)).orElse(false) &&
                             assignmentState.host().map(h -> !h.trim().equals(ConsumerGroupCommand.MISSING_COLUMN_VALUE)).orElse(false);
                 }, "Expected a 'Stable' group status, rows and valid values for consumer id / client id / host columns in describe results for non-offset-committing group " + group + ".");
+
+                try (ConsumerGroupCommand.ConsumerGroupService summaryService = consumerGroupService(new String[] {
+                    "--bootstrap-server", clusterInstance.bootstrapServers(), "--describe", "--group", group, "--summary"
+                })) {
+                    String output = ToolsTestUtils.captureStandardOut(describeGroups(summaryService));
+                    assertTrue(output.contains("Total partitions: 1"));
+                    assertTrue(output.contains("Known lag partitions: 0"));
+                    assertTrue(output.contains("Unknown lag partitions: 1"));
+                    assertTrue(output.contains("Lagging partitions: 0"));
+                    assertTrue(output.contains("Total lag: N/A"));
+                    assertTrue(output.contains("Average lag: N/A"));
+                    assertTrue(output.contains("Maximum lag: N/A"));
+                }
             }
         }
     }

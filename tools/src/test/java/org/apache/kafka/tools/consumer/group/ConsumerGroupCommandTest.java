@@ -18,6 +18,7 @@ package org.apache.kafka.tools.consumer.group;
 
 import org.apache.kafka.common.GroupState;
 import org.apache.kafka.common.GroupType;
+import org.apache.kafka.common.utils.internals.Exit;
 import org.apache.kafka.tools.ToolsTestUtils;
 
 import org.junit.jupiter.api.Test;
@@ -26,6 +27,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -34,9 +36,63 @@ import joptsimple.OptionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class ConsumerGroupCommandTest {
     private static final String DUMMY_BOOTSTRAP_SERVERS = "localhost:9092";
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSummaryWithOffsetDescription(boolean explicitOffsets) {
+        List<String> args = new ArrayList<>(List.of(
+            "--bootstrap-server", DUMMY_BOOTSTRAP_SERVERS, "--describe", "--group", "test-group", "--summary"));
+        if (explicitOffsets)
+            args.add("--offsets");
+
+        ConsumerGroupCommandOptions opts = ConsumerGroupCommandOptions.fromArgs(args.toArray(new String[0]));
+        assertTrue(opts.options.has(opts.summaryOpt));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"--members", "--state"})
+    public void testSummaryRejectsOtherDescriptions(String subAction) {
+        Exit.setExitProcedure((status, message) -> {
+            assertEquals(1, status);
+            throw new IllegalArgumentException(message);
+        });
+        try {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> ConsumerGroupCommandOptions.fromArgs(new String[] {
+                    "--bootstrap-server", DUMMY_BOOTSTRAP_SERVERS, "--describe", "--group", "test-group",
+                    "--summary", subAction
+                }));
+            assertTrue(error.getMessage().contains("summary"));
+            assertTrue(error.getMessage().contains(subAction.substring(2)));
+        } finally {
+            Exit.resetExitProcedure();
+        }
+    }
+
+    private static Stream<List<String>> invalidSummaryActions() {
+        return Stream.of(
+            List.of(),
+            List.of("--list"),
+            List.of("--delete", "--group", "test-group"),
+            List.of("--delete-offsets", "--group", "test-group", "--topic", "test-topic"),
+            List.of("--reset-offsets", "--group", "test-group", "--all-topics", "--to-current"),
+            List.of("--validate-regex", "test.*")
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidSummaryActions")
+    public void testSummaryRequiresDescribe(List<String> action) {
+        List<String> args = new ArrayList<>(List.of("--bootstrap-server", DUMMY_BOOTSTRAP_SERVERS, "--summary"));
+        args.addAll(action);
+        OptionException error = assertThrows(OptionException.class,
+            () -> ConsumerGroupCommandOptions.fromArgs(args.toArray(new String[0])));
+        assertTrue(error.getMessage().contains("summary"));
+    }
 
     @Test
     public void testValidateRegexCommandWithValidRegex() {
