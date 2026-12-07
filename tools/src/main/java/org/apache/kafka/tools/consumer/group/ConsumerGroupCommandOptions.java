@@ -67,6 +67,9 @@ public class ConsumerGroupCommandOptions extends CommandDefaultOptions {
     private static final String OFFSETS_DOC = "Describe the group and list all topic partitions in the group along with their offset lag. " +
         "This is the default sub-action of and may be used with the --describe option only." + NL +
         "Example: --bootstrap-server localhost:9092 --describe --group group1 --offsets";
+    private static final String SUMMARY_DOC = "Summarize partition lag per consumer group instead of listing individual partitions. " +
+        "Use with --describe, optionally with --offsets; cannot be combined with --members or --state. " +
+        "Unavailable lag is excluded from totals, averages and maxima; statistics with no known lag are shown as N/A.";
     private static final String STATE_DOC = "When specified with --describe, it displays the state of the group." + NL +
         "Example: --bootstrap-server localhost:9092 --describe --group group1 --state" + NL +
         "When specified with --list, it displays the states of the groups. It can also be used to list groups with specific states." + NL +
@@ -104,6 +107,7 @@ public class ConsumerGroupCommandOptions extends CommandDefaultOptions {
     final OptionSpec<Void> membersOpt;
     final OptionSpec<Void> verboseOpt;
     final OptionSpec<Void> offsetsOpt;
+    final OptionSpec<Void> summaryOpt;
     final OptionSpec<String> stateOpt;
     final OptionSpec<String> typeOpt;
     final OptionSpec<String> validateRegexOpt;
@@ -182,6 +186,8 @@ public class ConsumerGroupCommandOptions extends CommandDefaultOptions {
             .availableIf(describeOpt);
         offsetsOpt = parser.accepts("offsets", OFFSETS_DOC)
             .availableIf(describeOpt);
+        summaryOpt = parser.accepts("summary", SUMMARY_DOC)
+            .availableIf(describeOpt);
         stateOpt = parser.accepts("state", STATE_DOC)
             .availableIf(describeOpt, listOpt)
             .withOptionalArg()
@@ -213,6 +219,7 @@ public class ConsumerGroupCommandOptions extends CommandDefaultOptions {
         }
 
         if (options.has(describeOpt)) {
+            CommandLineUtils.checkInvalidArgs(parser, options, summaryOpt, Set.of(membersOpt, stateOpt));
             if (!options.has(groupOpt) && !options.has(allGroupsOpt))
                 CommandLineUtils.printUsageAndExit(parser,
             "Option " + describeOpt + " takes one of these options: " + allGroupSelectionScopeOpts.stream().map(Object::toString).collect(Collectors.joining(", ")));

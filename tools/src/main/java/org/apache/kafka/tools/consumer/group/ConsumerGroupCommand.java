@@ -373,6 +373,26 @@ public class ConsumerGroupCommand {
             });
         }
 
+        private void printLagSummary(
+            Map<String, Entry<Optional<GroupState>, Optional<Collection<PartitionAssignmentState>>>> offsets
+        ) {
+            offsets.forEach((groupId, tuple) -> {
+                Optional<Collection<PartitionAssignmentState>> assignments = tuple.getValue();
+                // An existing group has one summary row, even when it has no partitions.
+                if (shouldPrintMemberState(groupId, tuple.getKey(), assignments.map(rows -> 1))) {
+                    ConsumerLagSummary summary = ConsumerLagSummary.calculate(assignments.orElseGet(List::of));
+                    System.out.printf("%nConsumer group: %s%n" +
+                            "Total partitions: %d%nKnown lag partitions: %d%nUnknown lag partitions: %d%n" +
+                            "Lagging partitions: %d%nTotal lag: %s%nAverage lag: %s%nMaximum lag: %s%n",
+                        groupId, summary.totalPartitions(), summary.knownLagPartitions(), summary.unknownLagPartitions(),
+                        summary.laggingPartitions(),
+                        summary.totalLag().isPresent() ? Long.toString(summary.totalLag().getAsLong()) : "N/A",
+                        summary.averageLag().isPresent() ? Double.toString(summary.averageLag().getAsDouble()) : "N/A",
+                        summary.maxLag().isPresent() ? Long.toString(summary.maxLag().getAsLong()) : "N/A");
+                }
+            });
+        }
+
         private static String printOffsetFormat(
             Optional<Collection<PartitionAssignmentState>> assignments,
             boolean verbose
@@ -549,7 +569,11 @@ public class ConsumerGroupCommand {
             if (subActions == 0 || offsetsOptPresent) {
                 TreeMap<String, Entry<Optional<GroupState>, Optional<Collection<PartitionAssignmentState>>>> offsets
                     = collectGroupsOffsets(groupIds);
-                printOffsets(offsets, opts.options.has(opts.verboseOpt));
+                if (opts.options.has(opts.summaryOpt)) {
+                    printLagSummary(offsets);
+                } else {
+                    printOffsets(offsets, opts.options.has(opts.verboseOpt));
+                }
             } else if (membersOptPresent) {
                 TreeMap<String, Entry<Optional<GroupState>, Optional<Collection<MemberAssignmentState>>>> members
                     = collectGroupsMembers(groupIds);

@@ -49,10 +49,14 @@ import org.apache.kafka.common.internals.KafkaFutureImpl;
 import org.apache.kafka.tools.ToolsTestUtils;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatcher;
 import org.mockito.ArgumentMatchers;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -62,22 +66,28 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class ConsumerGroupServiceTest {
@@ -92,6 +102,184 @@ public class ConsumerGroupServiceTest {
             .toList();
 
     private final Admin admin = mock(Admin.class);
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDescribeLagSummary(boolean explicitOffsets) {
+        List<String> args = new ArrayList<>(List.of("--group", GROUP, "--summary"));
+        if (explicitOffsets)
+            args.add("--offsets");
+        Entry<String, String> output = describeOutput(args, Map.of(GROUP,
+            Map.entry(Optional.of(GroupState.STABLE), Optional.of(summaryAssignments(GROUP, 100L, 50L, 0L, 400L)))));
+
+        assertEquals("""
+            Consumer group: testGroup
+            Total partitions: 4
+            Known lag partitions: 4
+            Unknown lag partitions: 0
+            Lagging partitions: 3
+            Total lag: 550
+            Average lag: 137.5
+            Maximum lag: 400""", output.getKey().trim());
+        assertEquals("", output.getValue());
+    }
+
+    @Test
+    public void testDescribeLagSummaryWithMissingLag() {
+        Entry<String, String> output = describeOutput(List.of("--group", GROUP, "--summary"), Map.of(GROUP,
+            Map.entry(Optional.of(GroupState.STABLE), Optional.of(summaryAssignments(GROUP, 100L, null, 200L)))));
+
+        assertEquals("""
+            Consumer group: testGroup
+            Total partitions: 3
+            Known lag partitions: 2
+            Unknown lag partitions: 1
+            Lagging partitions: 2
+            Total lag: 300
+            Average lag: 150.0
+            Maximum lag: 200""", output.getKey().trim());
+    }
+
+    @Test
+    public void testDescribeLagSummaryWithAllLagMissing() {
+        Entry<String, String> output = describeOutput(List.of("--group", GROUP, "--summary"), Map.of(GROUP,
+            Map.entry(Optional.of(GroupState.STABLE), Optional.of(summaryAssignments(GROUP, null, null)))));
+
+        assertEquals("""
+            Consumer group: testGroup
+            Total partitions: 2
+            Known lag partitions: 0
+            Unknown lag partitions: 2
+            Lagging partitions: 0
+            Total lag: N/A
+            Average lag: N/A
+            Maximum lag: N/A""", output.getKey().trim());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = GroupState.class, names = {"STABLE", "EMPTY", "RECONCILING"})
+    public void testDescribeLagSummaryWithoutPartitions(GroupState state) {
+        Entry<String, String> output = describeOutput(List.of("--group", GROUP, "--summary"), Map.of(GROUP,
+            Map.entry(Optional.of(state), Optional.of(List.of()))));
+
+        assertEquals("""
+            Consumer group: testGroup
+            Total partitions: 0
+            Known lag partitions: 0
+            Unknown lag partitions: 0
+            Lagging partitions: 0
+            Total lag: N/A
+            Average lag: N/A
+            Maximum lag: N/A""", output.getKey().trim());
+        if (state == GroupState.EMPTY)
+            assertTrue(output.getValue().contains("has no active members"));
+        else if (state == GroupState.RECONCILING)
+            assertTrue(output.getValue().contains("is rebalancing"));
+        else
+            assertEquals("", output.getValue());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDescribeLagSummaryForMissingGroup(boolean missingAssignments) {
+        Entry<String, String> output = describeOutput(List.of("--group", GROUP, "--summary"), Map.of(GROUP,
+            Map.entry(Optional.of(GroupState.DEAD), missingAssignments ? Optional.empty() : Optional.of(List.of()))));
+
+        assertTrue(output.getKey().contains("does not exist"));
+        assertFalse(output.getKey().contains("Total lag:"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDescribeLagSummaryForMultipleGroups(boolean allGroups) {
+        List<String> args = allGroups ? List.of("--all-groups", "--summary") :
+            List.of("--group", "first-group", "--group", "second-group", "--summary");
+        Entry<String, String> output = describeOutput(args, Map.of(
+            "first-group", Map.entry(Optional.of(GroupState.STABLE), Optional.of(summaryAssignments("first-group", 100L))),
+            "second-group", Map.entry(Optional.of(GroupState.STABLE), Optional.of(summaryAssignments("second-group", 0L)))));
+
+        assertEquals(List.of(
+            "Consumer group: first-group", "Total partitions: 1", "Known lag partitions: 1", "Unknown lag partitions: 0",
+            "Lagging partitions: 1", "Total lag: 100", "Average lag: 100.0", "Maximum lag: 100",
+            "Consumer group: second-group", "Total partitions: 1", "Known lag partitions: 1", "Unknown lag partitions: 0",
+            "Lagging partitions: 0", "Total lag: 0", "Average lag: 0.0", "Maximum lag: 0"
+        ), output.getKey().lines().filter(line -> !line.isBlank()).toList());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testPartitionOutputWithoutSummary(boolean verbose) {
+        List<String> args = new ArrayList<>(List.of("--group", GROUP));
+        if (verbose)
+            args.add("--verbose");
+        Entry<String, String> output = describeOutput(args, Map.of(GROUP,
+            Map.entry(Optional.of(GroupState.STABLE), Optional.of(summaryAssignments(GROUP, 100L)))));
+
+        List<List<String>> rows = output.getKey().lines().filter(line -> !line.isBlank())
+            .map(line -> Arrays.asList(line.trim().split("\\s+"))).toList();
+        assertEquals(verbose ? List.of(
+            List.of("GROUP", "TOPIC", "PARTITION", "LEADER-EPOCH", "CURRENT-OFFSET", "LOG-END-OFFSET", "LAG", "CONSUMER-ID", "HOST", "CLIENT-ID"),
+            List.of(GROUP, "test-topic", "0", "-", "-", "-", "100", "-", "-", "-")
+        ) : List.of(
+            List.of("GROUP", "TOPIC", "PARTITION", "CURRENT-OFFSET", "LOG-END-OFFSET", "LAG", "CONSUMER-ID", "HOST", "CLIENT-ID"),
+            List.of(GROUP, "test-topic", "0", "-", "-", "100", "-", "-", "-")
+        ), rows);
+        assertEquals("", output.getValue());
+    }
+
+    private List<PartitionAssignmentState> summaryAssignments(String group, Long... lags) {
+        return IntStream.range(0, lags.length).mapToObj(partition -> new PartitionAssignmentState(
+            group, Optional.empty(), Optional.of("test-topic"), Optional.of(partition), Optional.empty(),
+            Optional.ofNullable(lags[partition]), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty()
+        )).toList();
+    }
+
+    private Entry<String, String> describeOutput(
+        List<String> describeArgs,
+        Map<String, Entry<Optional<GroupState>, Optional<Collection<PartitionAssignmentState>>>> offsets
+    ) {
+        List<String> args = new ArrayList<>(List.of("--bootstrap-server", "localhost:9092", "--describe"));
+        args.addAll(describeArgs);
+        try (ConsumerGroupCommand.ConsumerGroupService service = spy(consumerGroupService(args.toArray(new String[0])))) {
+            List<String> groups = new ArrayList<>(new TreeMap<>(offsets).keySet());
+            if (describeArgs.contains("--all-groups"))
+                doReturn(groups).when(service).listConsumerGroups();
+            doReturn(new TreeMap<>(offsets)).when(service).collectGroupsOffsets(any());
+
+            Entry<String, String> output = ToolsTestUtils.grabConsoleOutputAndError(() -> assertDoesNotThrow(service::describeGroups));
+
+            verify(service).collectGroupsOffsets(groups);
+            verifyNoInteractions(admin);
+            return output;
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    public void testLagSummaryUsesExistingAdminRequests() throws Exception {
+        when(admin.describeConsumerGroups(ArgumentMatchers.eq(List.of(GROUP)), any()))
+            .thenReturn(describeGroupsResult(GroupState.STABLE));
+        when(admin.listConsumerGroupOffsets(ArgumentMatchers.eq(listConsumerGroupOffsetsSpec()), any()))
+            .thenReturn(listGroupOffsetsResult(GROUP));
+        when(admin.listOffsets(offsetsArgMatcher(), any())).thenReturn(listOffsetsResult());
+        when(admin.describeTopics(anySet(), any())).thenReturn(describeTopicsResult());
+
+        try (ConsumerGroupCommand.ConsumerGroupService service = consumerGroupService(new String[] {
+            "--bootstrap-server", "localhost:9092", "--group", GROUP, "--describe", "--summary"
+        })) {
+            String output = ToolsTestUtils.captureStandardOut(() -> assertDoesNotThrow(service::describeGroups));
+            assertTrue(output.contains("Total partitions: 50"));
+            assertTrue(output.contains("Unknown lag partitions: 0"));
+            assertTrue(output.contains("Total lag: 0"));
+            assertTrue(output.contains("Average lag: 0.0"));
+            assertTrue(output.contains("Maximum lag: 0"));
+
+            verify(admin).describeConsumerGroups(ArgumentMatchers.eq(List.of(GROUP)), any());
+            verify(admin).listConsumerGroupOffsets(ArgumentMatchers.eq(listConsumerGroupOffsetsSpec()), any());
+            verify(admin).listOffsets(offsetsArgMatcher(), any());
+        }
+    }
 
     @Test
     public void testAdminRequestsForDescribeOffsets() throws Exception {
